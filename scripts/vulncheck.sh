@@ -3,6 +3,8 @@
 # does not list. Advisories only present in modules we require but never call are reported, not fatal.
 set -eu
 cd "$(dirname "$0")/.."
+# without jq the list of reachable findings comes back empty and the check would pass
+command -v jq >/dev/null || { echo "vulncheck needs jq" >&2; exit 2; }
 out=$(mktemp)
 go run golang.org/x/vuln/cmd/govulncheck@latest -format json ./... > "$out"
 # a finding whose first trace frame names a function is one our code calls into

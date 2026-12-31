@@ -33,6 +33,51 @@ func TestDedupScopedByChain(t *testing.T) {
 	}
 }
 
+// The alarms of a chain that left the configuration are closed through the top-level channels at the next start.
+// It logs, and the log goroutine reads td, so like the dedup test above it sits after every test that replaces td.
+func TestRestoredRemovedChain(t *testing.T) {
+	now := time.Now()
+	jailed, missed := "v is no longer active on gone-1: validator is jailed", "v has missed 5 blocks on live-1"
+	a := &alarmCache{
+		AllAlarms: map[string]map[string]alarmInfo{
+			"Gone": {jailed: {Since: now.Add(-72 * time.Hour), Id: "valoper1gonejailed"}},
+			"Live": {missed: {Since: now.Add(-72 * time.Hour)}},
+		},
+		SentPdAlarms: map[string]time.Time{"Gone\x00" + jailed: now},
+		SentDiAlarms: map[string]time.Time{
+			"Gone\x00" + jailed: now,
+			"Gone\x00upgrade v1 is scheduled at height 5 on gone-1": now, // a later notice took over from it
+			"Live\x00" + missed: now,
+			"Live\x00voting power of v on live-1 fell by 12.00% to 1.00% of the set": now, // a one-off event
+		},
+		SentTgAlarms:  map[string]time.Time{"Gone\x00" + jailed: now},
+		SentSlkAlarms: map[string]time.Time{},
+	}
+	live := &ChainConfig{Alerts: AlertConfig{ConsecutiveMissed: 5}}
+	c := &Config{Chains: map[string]*ChainConfig{"Live": live}}
+	c.Pagerduty.Enabled, c.Pagerduty.ApiKey = true, "key"
+	c.Discord.Enabled, c.Discord.Webhook = true, "https://discord.invalid/hook"
+	got := a.restored(c)
+	if len(got) != 1 {
+		t.Fatalf("want one resolve for the removed chain: %+v", got)
+	}
+	m := got[0]
+	if !m.resolved || m.chain != "Gone" || m.message != jailed || m.uniqueId != "valoper1gonejailed" || !m.pd || !m.disc || m.tg || m.slk ||
+		m.discHook != "https://discord.invalid/hook" || m.key != "key" {
+		t.Fatalf("resolve %+v", m)
+	}
+	if _, ok := a.AllAlarms["Gone"]; ok || len(a.AllAlarms["Live"]) != 1 {
+		t.Fatalf("open alarms %+v", a.AllAlarms)
+	}
+	// the entries a resolve is on its way for stay until it is sent; telegram is not set up, so that one is dropped
+	if len(a.SentPdAlarms) != 1 || len(a.SentTgAlarms) != 0 || len(a.SentDiAlarms) != 2 || a.SentDiAlarms["Live\x00"+missed].IsZero() {
+		t.Fatalf("sent maps pd=%v tg=%v di=%v", a.SentPdAlarms, a.SentTgAlarms, a.SentDiAlarms)
+	}
+	if live.statConsecutiveMiss != 5 {
+		t.Fatalf("the restored missed-blocks alarm must stand until a block is signed, count is %v", live.statConsecutiveMiss)
+	}
+}
+
 func TestChatMarkupEscaped(t *testing.T) {
 	msg := &alertMsg{chain: "c", chainId: "c-1", message: "proposal #1 ([x](https://e) <!channel> @everyone) on c-1 is open for voting until 2026-01-01 00:00 UTC and v has not voted"}
 	if d := buildDiscordMessage(msg).Embeds[0].Description; !strings.Contains(d, `\[x\](https://e)`) || strings.Contains(d, "@everyone") {
@@ -110,25 +155,6 @@ func TestConsAddressRejectsBadKeys(t *testing.T) {
 func TestCleanNodeString(t *testing.T) {
 	if got := clean("bad\xff\x01name"+strings.Repeat("y", 100), 70); !strings.HasPrefix(got, "bad�name") || len([]rune(got)) != 70 {
 		t.Errorf("clean = %q", got)
-	}
-}
-
-func TestClearStaleKeepsLongLivedAlarms(t *testing.T) {
-	old := time.Now().Add(-48 * time.Hour)
-	sent := map[string]time.Time{
-		"Zeta\x00proposal #70 (x) on zetachain_7000-1 is open for voting until 2026-11-07 16:12 UTC and v has not voted": old,
-		"Babylon\x00upgrade v4.7 is scheduled at height 4980300 on bbn-1":                                                old,
-		"Mantra\x00v has missed 10 blocks on mantra-1":                                                                   old,
-		"Mantra\x00RPC node a is down":                                                                                   time.Now(),
-	}
-	clearStale(sent, "Discord", false, staleHours)
-	if len(sent) != 3 {
-		t.Fatalf("expected the proposal, the upgrade and the fresh node alarm to survive, got %v", sent)
-	}
-	for k := range sent {
-		if strings.Contains(k, "has missed") {
-			t.Fatalf("stale missed-blocks alarm was restored")
-		}
 	}
 }
 

@@ -95,3 +95,84 @@ func TestAlarmCollector(t *testing.T) {
 		t.Fatalf("labels %q", strings.Join(got, " "))
 	}
 }
+
+// watched points td at one chain with a buffered alert channel and opens the given alarms on it, as a state file
+// would restore them.
+func watched(t *testing.T, cc *ChainConfig, open ...string) {
+	saved := td
+	td = &Config{Chains: map[string]*ChainConfig{cc.name: cc}, alertChan: make(chan *alertMsg, 20), NodeDownMin: 3}
+	alarms.notifyMux.Lock()
+	alarms.AllAlarms[cc.name] = make(map[string]alarmInfo)
+	for _, m := range open {
+		alarms.AllAlarms[cc.name][m] = alarmInfo{Since: time.Unix(1, 0)}
+	}
+	alarms.notifyMux.Unlock()
+	t.Cleanup(func() {
+		td = saved
+		alarms.forget(cc.name, open...)
+	})
+}
+
+// A stalled alarm restored after a restart during a halt stands while the chain is halted and resolves when it moves.
+func TestRestoredStalledAlarmResolves(t *testing.T) {
+	cc := &ChainConfig{name: "halted", ChainId: "c-1", valInfo: &ValInfo{}, Alerts: AlertConfig{StalledAlerts: true, Stalled: 10, StalledPriority: "critical"}}
+	// raised under a threshold the config no longer has, so the text cannot be rebuilt from the settings
+	old := "stalled: have not seen a new block on c-1 in 5 minutes"
+	watched(t, cc, old)
+	cc.checkAlarms()
+	if got := drain(td.alertChan); len(got) != 0 {
+		t.Fatalf("judged before anything was known about the chain: %+v", got)
+	}
+	cc.seedBlock(100, time.Now().Add(-6*time.Hour))
+	cc.checkAlarms()
+	if got := drain(td.alertChan); len(got) != 0 || cc.lastBlockNum != 100 {
+		t.Fatalf("still halted, the open alarm covers it: %+v", got)
+	}
+	cc.lastBlockTime = time.Now()
+	cc.checkAlarms()
+	got := drain(td.alertChan)
+	if len(got) != 1 || !got[0].resolved || got[0].message != old || alarms.getCount("halted") != 0 {
+		t.Fatalf("chain is moving again: %+v", got)
+	}
+}
+
+// With no restored alarm, a start during a halt raises one from the first node status.
+func TestStalledRaisedFromNodeStatus(t *testing.T) {
+	cc := &ChainConfig{name: "fresh", ChainId: "c-1", valInfo: &ValInfo{}, Alerts: AlertConfig{StalledAlerts: true, Stalled: 10, StalledPriority: "critical"}}
+	watched(t, cc)
+	cc.seedBlock(100, time.Now().Add(-time.Hour))
+	cc.checkAlarms()
+	cc.checkAlarms()
+	got := drain(td.alertChan)
+	if len(got) != 1 || got[0].resolved || got[0].severity != "critical" {
+		t.Fatalf("want one stalled alarm: %+v", got)
+	}
+	alarms.forget("fresh", got[0].message)
+}
+
+func TestRestoredValidatorAlarmsResolve(t *testing.T) {
+	cc := &ChainConfig{name: "val", ChainId: "v-1", ValAddress: "valoper1x", valInfo: &ValInfo{Moniker: "new name", Window: 100},
+		Nodes:  []*NodeConfig{{Url: "http://a", AlertIfDown: true}},
+		Alerts: AlertConfig{AlertIfInactive: true, ConsecutiveAlerts: true, ConsecutiveMissed: 5, PercentageAlerts: true, Window: 10}}
+	jailed, missed, node := "old name is no longer active on v-1: validator is jailed", "old name has missed 5 blocks on v-1",
+		"RPC node http://gone has been down for > 3 minutes on v-1"
+	watched(t, cc, jailed, missed, node)
+	cc.statConsecutiveMiss = 5 // as restored() leaves it
+	cc.checkAlarms()
+	got := drain(td.alertChan)
+	if len(got) != 1 || !got[0].resolved || got[0].message != node || got[0].uniqueId != "http://gone" {
+		t.Fatalf("only the node that left the config resolves while the validator is still out: %+v", got)
+	}
+	cc.valInfo.Bonded, cc.statConsecutiveMiss = true, 0
+	cc.checkAlarms()
+	want := map[string]string{jailed: "valoper1xjailed", missed: "valoper1xconsecutive"}
+	got = drain(td.alertChan)
+	if len(got) != 2 {
+		t.Fatalf("want both resolved: %+v", got)
+	}
+	for _, g := range got {
+		if !g.resolved || want[g.message] != g.uniqueId {
+			t.Fatalf("resolve %+v", g)
+		}
+	}
+}

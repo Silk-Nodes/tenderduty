@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,6 +72,7 @@ type alarmCache struct {
 type alarmInfo struct {
 	Since    time.Time `json:"since"`
 	Severity string    `json:"severity,omitempty"`
+	Id       string    `json:"id,omitempty"` // the id it was raised under, to resolve it once its chain has left the config
 }
 
 // UnmarshalJSON also reads the bare timestamp that state files written before the severity was kept hold.
@@ -134,9 +136,6 @@ func shouldNotify(msg *alertMsg, dest notifyDest) bool {
 	defer alarms.notifyMux.Unlock()
 	var whichMap map[string]time.Time
 	var service string
-	if alarms.AllAlarms[msg.chain] == nil {
-		alarms.AllAlarms[msg.chain] = make(map[string]alarmInfo)
-	}
 	switch dest {
 	case pd:
 		whichMap = alarms.SentPdAlarms
@@ -557,6 +556,14 @@ func (c *Config) alertText(chainName, message, text, severity string, resolved b
 	if uniq == "" {
 		uniq = c.Chains[chainName].ChainId
 	}
+	if resolved {
+		// under the id the alarm was raised with, which the chain's settings may no longer give
+		alarms.notifyMux.RLock()
+		if was := alarms.AllAlarms[chainName][message].Id; was != "" {
+			uniq = was
+		}
+		alarms.notifyMux.RUnlock()
+	}
 	al := c.Chains[chainName].Alerts
 	a := &alertMsg{
 		pd:           c.Pagerduty.Enabled && al.Pagerduty.Enabled && wants(al.Pagerduty.SeverityThreshold, severity, resolved),
@@ -593,9 +600,9 @@ func (c *Config) alertText(chainName, message, text, severity string, resolved b
 	case resolved:
 	case open:
 		// raised again while still open: keep when it started, the severity may have been reconfigured
-		alarms.AllAlarms[chainName][message] = alarmInfo{Since: cur.Since, Severity: severity}
+		alarms.AllAlarms[chainName][message] = alarmInfo{Since: cur.Since, Severity: severity, Id: uniq}
 	default:
-		alarms.AllAlarms[chainName][message] = alarmInfo{Since: time.Now(), Severity: severity}
+		alarms.AllAlarms[chainName][message] = alarmInfo{Since: time.Now(), Severity: severity, Id: uniq}
 	}
 }
 
@@ -649,27 +656,106 @@ func (a *alarmCache) forget(chain string, messages ...string) {
 	}
 }
 
+// restored goes through the alarms read from the state file, once, before any chain is watched. An alarm on a chain
+// that is still configured is left to that chain's own checks. A chain that has left the configuration can resolve
+// nothing, so its open alarms are returned as resolves for the top-level channels: its own webhooks and keys went
+// with its config block. A sent entry with no open alarm behind it (a notice a later one took over from, a one-off
+// event) is dropped.
+func (a *alarmCache) restored(c *Config) []*alertMsg {
+	a.notifyMux.Lock()
+	defer a.notifyMux.Unlock()
+	gone := make(map[string]*alertMsg)
+	for chain, open := range a.AllAlarms {
+		cc := c.Chains[chain]
+		for message, info := range open {
+			_, kind := alertKind(message)
+			switch {
+			case cc == nil:
+				m := &alertMsg{
+					resolved: true, severity: "info", chain: chain, chainId: chain, message: message,
+					text:     chain + " was removed from the configuration, closing: " + message,
+					uniqueId: info.Id, key: c.Pagerduty.ApiKey,
+					discHook: c.Discord.Webhook, slkHook: c.Slack.Webhook, tgKey: c.Telegram.ApiKey, tgChannel: c.Telegram.Channel,
+				}
+				gone[dedupKey(m)] = m
+			case kind == "Voting power" || kind == "Alert":
+				delete(open, message) // a one-off event, no check resolves it
+			default:
+				l(fmt.Sprintf("📂 restored alarm on %s - %s", chain, message))
+				// the count is not saved, so the alarm stands until the validator signs a block
+				if kind == "Missed blocks" && !strings.Contains(message, missedPct) {
+					cc.statConsecutiveMiss = float64(cc.Alerts.ConsecutiveMissed)
+				}
+			}
+		}
+		if cc == nil {
+			delete(a.AllAlarms, chain)
+		}
+	}
+	for _, d := range []struct {
+		name string
+		sent map[string]time.Time
+		ok   bool // the top-level settings can reach the channel
+		flag func(*alertMsg) *bool
+	}{
+		{"PagerDuty", a.SentPdAlarms, c.Pagerduty.Enabled && c.Pagerduty.ApiKey != "", func(m *alertMsg) *bool { return &m.pd }},
+		{"Discord", a.SentDiAlarms, c.Discord.Enabled && c.Discord.Webhook != "", func(m *alertMsg) *bool { return &m.disc }},
+		{"Telegram", a.SentTgAlarms, c.Telegram.Enabled && c.Telegram.ApiKey != "" && c.Telegram.Channel != "", func(m *alertMsg) *bool { return &m.tg }},
+		{"Slack", a.SentSlkAlarms, c.Slack.Enabled && c.Slack.Webhook != "", func(m *alertMsg) *bool { return &m.slk }},
+	} {
+		for key := range d.sent {
+			chain, message, _ := strings.Cut(key, "\x00")
+			// PagerDuty resolves by id, which state files written before the id was kept do not have
+			if m := gone[key]; m != nil && d.ok && (d.name != "PagerDuty" || m.uniqueId != "") {
+				*d.flag(m) = true // the entry goes when the resolve is sent
+				continue
+			}
+			if c.Chains[chain] == nil {
+				l(fmt.Sprintf("🗑 %s is no longer configured, dropping its %s alarm; if it is still open there, close it by hand - %s", chain, d.name, message))
+			} else if _, open := a.AllAlarms[chain][message]; open {
+				continue
+			}
+			delete(d.sent, key)
+		}
+	}
+	out := make([]*alertMsg, 0, len(gone))
+	for _, m := range gone {
+		l(fmt.Sprintf("🗑 %s is no longer configured, closing its alarm - %s", m.chain, m.message))
+		out = append(out, m)
+	}
+	return out
+}
+
+// setAlarm raises the alarm when its condition holds and none is open, and resolves the open ones when it does not.
+// The open alarms come from the shared list, which the state file restores, and each is resolved by the text it was
+// raised with, so a restart, a renamed validator or a changed threshold cannot leave one that nothing resolves.
+func (cc *ChainConfig) setAlarm(on bool, open []string, msg, severity string, id *string) {
+	switch {
+	case on && len(open) == 0:
+		td.alert(cc.name, msg, severity, false, id)
+	case !on:
+		for _, m := range open {
+			td.alert(cc.name, m, "info", true, id)
+		}
+	}
+}
+
+// missedPct is the part of the text that tells the slashing window alarm from the consecutive one; both are of
+// the kind "Missed blocks".
+const missedPct = "has missed > "
+
 // watch handles monitoring for missed blocks, stalled chain, node downtime
 // and also updates a few prometheus stats
 func (cc *ChainConfig) watch() {
-	var missedAlarm, pctAlarm, noNodes bool
-	inactive := "jailed"
-	nodeAlarms := make(map[string]bool)
+	noRpc := fmt.Sprintf("no RPC endpoints are working for %s", cc.ChainId)
 
 	// wait until we have a moniker:
 	noNodesSec := 0 // delay a no-nodes alarm for 30 seconds, too noisy.
 	for {
 		if cc.valInfo == nil || cc.valInfo.Moniker == "not connected" {
 			time.Sleep(time.Second)
-			if cc.Alerts.AlertIfNoServers && !noNodes && cc.noNodes && noNodesSec >= 60*td.NodeDownMin {
-				noNodes = true
-				td.alert(
-					cc.name,
-					fmt.Sprintf("no RPC endpoints are working for %s", cc.ChainId),
-					"critical",
-					false,
-					cc.alertId(""),
-				)
+			if cc.Alerts.AlertIfNoServers && cc.noNodes && noNodesSec >= 60*td.NodeDownMin {
+				cc.setAlarm(true, openAlarms(cc.name, "No RPC endpoints"), noRpc, "critical", cc.alertId(""))
 			}
 			noNodesSec += 1
 			continue
@@ -688,165 +774,24 @@ func (cc *ChainConfig) watch() {
 		time.Sleep(2 * time.Second)
 
 		// alert if we can't monitor
+		open := openAlarms(cc.name, "No RPC endpoints")
 		switch {
-		case cc.Alerts.AlertIfNoServers && !noNodes && cc.noNodes:
+		case cc.Alerts.AlertIfNoServers && cc.noNodes && len(open) == 0:
 			noNodesSec += 2
 			if noNodesSec <= 30*td.NodeDownMin {
 				if noNodesSec%20 == 0 {
 					l(fmt.Sprintf("no nodes available on %s for %d seconds, deferring alarm", cc.ChainId, noNodesSec))
 				}
-				noNodes = false
 			} else {
 				noNodesSec = 0
-				noNodes = true
-				td.alert(
-					cc.name,
-					fmt.Sprintf("no RPC endpoints are working for %s", cc.ChainId),
-					"critical",
-					false,
-					cc.alertId(""),
-				)
+				td.alert(cc.name, noRpc, "critical", false, cc.alertId(""))
 			}
-		case cc.Alerts.AlertIfNoServers && noNodes && !cc.noNodes:
-			noNodes = false
-			td.alert(
-				cc.name,
-				fmt.Sprintf("no RPC endpoints are working for %s", cc.ChainId),
-				"critical",
-				true,
-				cc.alertId(""),
-			)
-		default:
+		case !cc.Alerts.AlertIfNoServers || !cc.noNodes:
 			noNodesSec = 0
+			cc.setAlarm(false, open, "", "", cc.alertId(""))
 		}
 
-		// stalled chain detection
-		stalled := !cc.lastBlockTime.IsZero() &&
-			cc.lastBlockTime.Before(time.Now().Add(time.Duration(-cc.Alerts.Stalled)*time.Minute))
-		if cc.Alerts.StalledAlerts && stalled != cc.lastBlockAlarm {
-			cc.lastBlockAlarm = stalled
-			severity := cc.Alerts.StalledPriority
-			if stalled {
-				cc.stalledMsg = fmt.Sprintf("stalled: have not seen a new block on %s in %d minutes", cc.ChainId, cc.Alerts.Stalled)
-				if cc.upgrade != nil && cc.upgrade.Height-cc.lastBlockNum <= 1 && cc.upgrade.Height >= cc.lastBlockNum {
-					cc.stalledMsg += fmt.Sprintf(", the chain halted at upgrade height %d (%s) and needs the new binary", cc.upgrade.Height, cc.upgrade.Name)
-				}
-			} else {
-				severity = "info"
-			}
-			td.alert(cc.name, cc.stalledMsg, severity, !stalled, cc.alertId(""))
-		}
-
-		// jailed detection - only alert if it changes.
-		if cc.Alerts.AlertIfInactive && cc.lastValInfo != nil && cc.lastValInfo.Bonded != cc.valInfo.Bonded &&
-			cc.lastValInfo.Moniker == cc.valInfo.Moniker {
-
-			id := *cc.alertId("jailed")
-			// just went inactive, figure out if it's jail or tombstone
-			if !cc.valInfo.Bonded && cc.lastValInfo.Bonded {
-				if cc.valInfo.Tombstoned {
-					// don't worry about changing it back ... lol.
-					inactive = "☠️ tombstoned 🪦"
-				}
-				td.alert(
-					cc.name,
-					fmt.Sprintf("%s is no longer active on %s: validator is %s", cc.valInfo.Moniker, cc.ChainId, inactive),
-					"critical",
-					false,
-					&id,
-				)
-			} else if cc.valInfo.Bonded && !cc.lastValInfo.Bonded {
-				td.alert(
-					cc.name,
-					fmt.Sprintf("%s is no longer active on %s: validator is %s", cc.valInfo.Moniker, cc.ChainId, inactive),
-					"info",
-					true,
-					&id,
-				)
-			}
-		}
-
-		// consecutive missed block alarms:
-		if !missedAlarm && cc.Alerts.ConsecutiveAlerts && int(cc.statConsecutiveMiss) >= cc.Alerts.ConsecutiveMissed {
-			// alert on missed block counter!
-			missedAlarm = true
-			id := *cc.alertId("consecutive")
-			td.alert(
-				cc.name,
-				fmt.Sprintf("%s has missed %d blocks on %s", cc.valInfo.Moniker, cc.Alerts.ConsecutiveMissed, cc.ChainId),
-				cc.Alerts.ConsecutivePriority,
-				false,
-				&id,
-			)
-		} else if missedAlarm && int(cc.statConsecutiveMiss) < cc.Alerts.ConsecutiveMissed {
-			// clear the alert
-			missedAlarm = false
-			id := *cc.alertId("consecutive")
-			td.alert(
-				cc.name,
-				fmt.Sprintf("%s has missed %d blocks on %s", cc.valInfo.Moniker, cc.Alerts.ConsecutiveMissed, cc.ChainId),
-				"info",
-				true,
-				&id,
-			)
-		}
-
-		// window percentage missed block alarms
-		if cc.Alerts.PercentageAlerts && !pctAlarm && 100*float64(cc.valInfo.Missed)/float64(cc.valInfo.Window) > float64(cc.Alerts.Window) {
-			// alert on missed block counter!
-			pctAlarm = true
-			id := *cc.alertId("percent")
-			td.alert(
-				cc.name,
-				fmt.Sprintf("%s has missed > %d%% of the slashing window's blocks on %s", cc.valInfo.Moniker, cc.Alerts.Window, cc.ChainId),
-				cc.Alerts.PercentagePriority,
-				false,
-				&id,
-			)
-		} else if cc.Alerts.PercentageAlerts && pctAlarm && 100*float64(cc.valInfo.Missed)/float64(cc.valInfo.Window) < float64(cc.Alerts.Window) {
-			// clear the alert
-			pctAlarm = false
-			id := *cc.alertId("percent")
-			td.alert(
-				cc.name,
-				fmt.Sprintf("%s has missed > %d%% of the slashing window's blocks on %s", cc.valInfo.Moniker, cc.Alerts.Window, cc.ChainId),
-				"info",
-				true,
-				&id,
-			)
-		}
-
-		// node down alarms
-		for _, node := range cc.Nodes {
-			// window percentage missed block alarms
-			if node.AlertIfDown && node.down && !node.wasDown && !node.downSince.IsZero() &&
-				time.Since(node.downSince) > time.Duration(td.NodeDownMin)*time.Minute {
-				// alert on dead node
-				if !nodeAlarms[node.Url] {
-				} else {
-					continue
-				}
-				nodeAlarms[node.Url] = true // used to keep active alert count correct
-				td.alert(
-					cc.name,
-					fmt.Sprintf("RPC node %s has been down for > %d minutes on %s", node.Url, td.NodeDownMin, cc.ChainId),
-					td.NodeDownSeverity,
-					false,
-					&node.Url,
-				)
-			} else if node.AlertIfDown && !node.down && node.wasDown {
-				// clear the alert
-				nodeAlarms[node.Url] = false
-				node.wasDown = false
-				td.alert(
-					cc.name,
-					fmt.Sprintf("RPC node %s has been down for > %d minutes on %s", node.Url, td.NodeDownMin, cc.ChainId),
-					"info",
-					true,
-					&node.Url,
-				)
-			}
-		}
+		cc.checkAlarms()
 
 		if td.Prom {
 			// raw block timer, ignoring finalized state
@@ -857,6 +802,76 @@ func (cc *ChainConfig) watch() {
 					td.statsChan <- cc.mkUpdate(metricNodeDownSeconds, time.Since(node.downSince).Seconds(), node.Url)
 				}
 			}
+		}
+	}
+}
+
+// checkAlarms holds the chain's state against its open alarms: stalled chain, inactive validator, missed blocks
+// and nodes that are down.
+func (cc *ChainConfig) checkAlarms() {
+	// stalled chain detection. Until a block or a node's status has been seen nothing is known about the chain, and
+	// an alarm restored from the state file stands.
+	if !cc.lastBlockTime.IsZero() || !cc.Alerts.StalledAlerts {
+		stalled := cc.Alerts.StalledAlerts && cc.lastBlockTime.Before(time.Now().Add(time.Duration(-cc.Alerts.Stalled)*time.Minute))
+		msg := fmt.Sprintf("stalled: have not seen a new block on %s in %d minutes", cc.ChainId, cc.Alerts.Stalled)
+		if cc.upgrade != nil && cc.upgrade.Height-cc.lastBlockNum <= 1 && cc.upgrade.Height >= cc.lastBlockNum {
+			msg += fmt.Sprintf(", the chain halted at upgrade height %d (%s) and needs the new binary", cc.upgrade.Height, cc.upgrade.Name)
+		}
+		cc.setAlarm(stalled, openAlarms(cc.name, "Chain stalled"), msg, cc.Alerts.StalledPriority, cc.alertId(""))
+	}
+
+	// the validator checks do not apply to a chain watched without one, where they only resolve what is left open
+	validator := !cc.rpcOnly()
+
+	// jailed detection: raised when the validator leaves the active set, resolved once it is bonded again. A failed
+	// query reads as unbonded with no moniker, which the moniker comparison keeps from raising it.
+	inactive := openAlarms(cc.name, "Validator inactive")
+	switch {
+	case !validator || !cc.Alerts.AlertIfInactive || cc.valInfo.Bonded:
+		cc.setAlarm(false, inactive, "", "", cc.alertId("jailed"))
+	case cc.lastValInfo != nil && cc.lastValInfo.Bonded && cc.lastValInfo.Moniker == cc.valInfo.Moniker:
+		state := "jailed"
+		if cc.valInfo.Tombstoned {
+			state = "☠️ tombstoned 🪦"
+		}
+		cc.setAlarm(true, inactive, fmt.Sprintf("%s is no longer active on %s: validator is %s", cc.valInfo.Moniker, cc.ChainId, state),
+			"critical", cc.alertId("jailed"))
+	}
+
+	// consecutive missed blocks, and the share of the slashing window missed
+	var consecutive, percent []string
+	for _, m := range openAlarms(cc.name, "Missed blocks") {
+		if strings.Contains(m, missedPct) {
+			percent = append(percent, m)
+		} else {
+			consecutive = append(consecutive, m)
+		}
+	}
+	cc.setAlarm(validator && cc.Alerts.ConsecutiveAlerts && int(cc.statConsecutiveMiss) >= cc.Alerts.ConsecutiveMissed, consecutive,
+		fmt.Sprintf("%s has missed %d blocks on %s", cc.valInfo.Moniker, cc.Alerts.ConsecutiveMissed, cc.ChainId),
+		cc.Alerts.ConsecutivePriority, cc.alertId("consecutive"))
+	// the window is not known until the first signing info answer, and until then a restored alarm stands
+	if pct := validator && cc.Alerts.PercentageAlerts; !pct || cc.valInfo.Window > 0 {
+		cc.setAlarm(pct && 100*float64(cc.valInfo.Missed)/float64(cc.valInfo.Window) > float64(cc.Alerts.Window), percent,
+			fmt.Sprintf("%s %s%d%% of the slashing window's blocks on %s", cc.valInfo.Moniker, missedPct, cc.Alerts.Window, cc.ChainId),
+			cc.Alerts.PercentagePriority, cc.alertId("percent"))
+	}
+
+	// node down alarms, by url
+	down := make(map[string][]string)
+	for _, m := range openAlarms(cc.name, "RPC node down") {
+		u, _, _ := strings.Cut(strings.TrimPrefix(m, "RPC node "), " ")
+		down[u] = append(down[u], m)
+	}
+	for _, node := range cc.Nodes {
+		cc.setAlarm(node.AlertIfDown && node.down && !node.downSince.IsZero() && time.Since(node.downSince) > time.Duration(td.NodeDownMin)*time.Minute,
+			down[node.Url], fmt.Sprintf("RPC node %s has been down for > %d minutes on %s", node.Url, td.NodeDownMin, cc.ChainId),
+			td.NodeDownSeverity, &node.Url)
+	}
+	for u, open := range down {
+		// a node that has left the configuration
+		if !slices.ContainsFunc(cc.Nodes, func(n *NodeConfig) bool { return n.Url == u }) {
+			cc.setAlarm(false, open, "", "", &u)
 		}
 	}
 }

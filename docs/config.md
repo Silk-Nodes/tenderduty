@@ -132,6 +132,14 @@ chains:
 | `chain."name".alerts.discord.*`            | This section is the same as the discord structure above. It allows disabling or enabling specific settings on a per-chain basis. Including routing to a different destination. If the webhook is blank it will use the settings defined in `discord.*` <br />*Note both `discord.enabled` and `chain."name".alerts.discord.enabled` must be 'yes' to get alerts.*                  |
 | `chain."name".alerts.telegram.*`           | This section is the same as the telegram structure above. It allows disabling or enabling specific settings on a per-chain basis. Including routing to a different destination. If the api_key and channel are blank it will use the settings defined in `telegram.*` <br />*Note both `telegram.enabled` and `chain."name".alerts.telegram.enabled` must be 'yes' to get alerts.* |
 
+## Removing a chain
+
+Take the chain's block out of the config, or its file out of `chains.d`, and restart. Alarms that were open for it are resolved at that start. The chain's own webhooks and keys left with its config block, so the resolve goes out through the top-level `discord`, `slack`, `telegram` and `pagerduty` settings. A chain that alerted to a destination of its own gets its resolve in the default channel, and a PagerDuty incident raised with a per-chain `api_key` has to be closed by hand. When a top-level channel is off, or has no webhook or key, the log names each alarm that could not be closed there.
+
+PagerDuty incidents are resolved by the id they were raised under, which the state file keeps for alarms raised by this version or later. An alarm that was already open before the upgrade resolves in the chat channels but not in PagerDuty.
+
+The same happens on a smaller scale when one node is removed from a chain, when an alert type is switched off, or when `valoper_address` is removed to keep the chain as RPC-only: the alarms that nothing can raise any more are resolved once the chain is connected.
+
 ## Node Settings: 
 
 *Note: if this section is omitted and public fallbacks are enabled, tenderduty will only use public endpoints. This is not encouraged for a few reasons: public nodes can be unreliable, some proxy servers do not support websockets (which td relies on for watching blocks,) and it consumes resources from other validators.*

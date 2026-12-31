@@ -27,7 +27,6 @@ import (
 
 const (
 	showBLocks = 512
-	staleHours = 24
 	// configMaxBytes caps a remote configuration download.
 	configMaxBytes = 4 << 20
 )
@@ -103,21 +102,20 @@ type savedState struct {
 // ChainConfig represents a validator to be monitored on a chain, it is somewhat of a misnomer since multiple
 // validators can be monitored on a single chain.
 type ChainConfig struct {
-	name           string
-	clientMux      sync.Mutex // guards client and wsclient while they are being replaced
-	wsclient       *websocket.Conn
-	client         *rpchttp.HTTP // legit tendermint client
-	currentUrl     string        // the node the client is pointed at
-	noNodes        bool          // tracks if all nodes are down
-	valInfo        *ValInfo      // recent validator state, only refreshed every few minutes
-	operator       string        // valoper used for staking and governance queries, found from a valcons when needed
-	lastValInfo    *ValInfo      // use for detecting newly-jailed/tombstone
-	blocksResults  []int
-	lastError      string
-	lastBlockTime  time.Time
-	lastBlockAlarm bool
-	lastBlockNum   int64
-	avgBlockTime   float64 // seconds between blocks over the last blockTimeWindow blocks
+	name          string
+	clientMux     sync.Mutex // guards client and wsclient while they are being replaced
+	wsclient      *websocket.Conn
+	client        *rpchttp.HTTP // legit tendermint client
+	currentUrl    string        // the node the client is pointed at
+	noNodes       bool          // tracks if all nodes are down
+	valInfo       *ValInfo      // recent validator state, only refreshed every few minutes
+	operator      string        // valoper used for staking and governance queries, found from a valcons when needed
+	lastValInfo   *ValInfo      // use for detecting newly-jailed/tombstone
+	blocksResults []int
+	lastError     string
+	lastBlockTime time.Time
+	lastBlockNum  int64
+	avgBlockTime  float64 // seconds between blocks over the last blockTimeWindow blocks
 
 	upgrade        *upgrade.Plan        // scheduled upgrade from x/upgrade, nil when none
 	upgradeKey     string               // name and height of the plan the current notices are about
@@ -129,7 +127,6 @@ type ChainConfig struct {
 	govErr         string               // last refresh problem, so it is logged once
 	upgradeStale   bool                 // the last plan refresh failed, so cc.upgrade may be out of date
 	proposalsStale bool                 // the last proposals refresh failed, so cc.proposals may be out of date
-	stalledMsg     string               // text of the open stalled alert, so the resolve matches it
 
 	statTotalSigns      float64
 	statTotalProps      float64
@@ -340,7 +337,6 @@ type NodeConfig struct {
 	AlertIfDown bool   `yaml:"alert_if_down"`
 
 	down       bool
-	wasDown    bool
 	syncing    bool
 	lastMsg    string
 	downSince  time.Time
@@ -746,47 +742,18 @@ func loadConfig(yamlFile, stateFile, chainConfigDirectory string, password *stri
 		}
 	}
 
-	// restore alarm state to prevent duplicate alerts
+	// restore alarm state to prevent duplicate alerts; Run sorts out what the configuration can still resolve
 	if saved.Alarms != nil {
-		if saved.Alarms.SentTgAlarms != nil {
-			alarms.SentTgAlarms = saved.Alarms.SentTgAlarms
-			clearStale(alarms.SentTgAlarms, "telegram", c.Pagerduty.Enabled, staleHours)
-		}
-		if saved.Alarms.SentPdAlarms != nil {
-			alarms.SentPdAlarms = saved.Alarms.SentPdAlarms
-			clearStale(alarms.SentPdAlarms, "PagerDuty", c.Pagerduty.Enabled, staleHours)
-		}
-		if saved.Alarms.SentDiAlarms != nil {
-			alarms.SentDiAlarms = saved.Alarms.SentDiAlarms
-			clearStale(alarms.SentDiAlarms, "Discord", c.Pagerduty.Enabled, staleHours)
-		}
-		if saved.Alarms.SentSlkAlarms != nil {
-			alarms.SentSlkAlarms = saved.Alarms.SentSlkAlarms
-			clearStale(alarms.SentSlkAlarms, "Slack", c.Pagerduty.Enabled, staleHours)
+		for _, m := range []struct{ to, from *map[string]time.Time }{
+			{&alarms.SentTgAlarms, &saved.Alarms.SentTgAlarms}, {&alarms.SentPdAlarms, &saved.Alarms.SentPdAlarms},
+			{&alarms.SentDiAlarms, &saved.Alarms.SentDiAlarms}, {&alarms.SentSlkAlarms, &saved.Alarms.SentSlkAlarms},
+		} {
+			if *m.from != nil {
+				*m.to = *m.from
+			}
 		}
 		if saved.Alarms.AllAlarms != nil {
 			alarms.AllAlarms = saved.Alarms.AllAlarms
-			for name, alrm := range saved.Alarms.AllAlarms {
-				// an alarm the chain can no longer produce would never resolve: the chain left the config, or it
-				// is RPC-only now and the alarm is about its former validator. Old alarms go the way clearStale
-				// sends them, proposals and upgrades excepted.
-				cc := c.Chains[name]
-				for msg, a := range alrm {
-					_, kind := alertKind(msg)
-					validatorOnly := kind == "Governance" || kind == "Voting power" || kind == "Missed blocks" || kind == "Validator inactive"
-					longLived := kind == "Governance" || kind == "Upgrade"
-					switch {
-					case cc == nil || (cc.rpcOnly() && validatorOnly):
-						l(fmt.Sprintf("🗑 dropping restored alarm that %s can no longer resolve - %s", name, msg))
-						delete(alrm, msg)
-					case !longLived && time.Since(a.Since).Hours() >= staleHours:
-						l(fmt.Sprintf("🗑 not restoring old alarm (%v >%d hours) from cache - %s", a.Since, staleHours, msg))
-						delete(alrm, msg)
-					default:
-						l("📂 restored dashboard alarm state - " + msg)
-					}
-				}
-			}
 		}
 	}
 
@@ -821,25 +788,6 @@ func loadConfig(yamlFile, stateFile, chainConfigDirectory string, password *stri
 	}
 
 	return c, nil
-}
-
-// clearStale drops sent alarms older than hours, except proposals and upgrades: those stay open for days and resolve
-// on their own when the vote or the plan ends, so dropping one only announces it again after the restart.
-func clearStale(alarms map[string]time.Time, what string, hasPagerduty bool, hours float64) {
-	for k := range alarms {
-		// sent-alarm keys are chain, NUL, message; dashboard keys are the message alone
-		_, kind := alertKind(k[strings.LastIndex(k, "\x00")+1:])
-		shown := strings.ReplaceAll(k, "\x00", " ") // journald ends the line at a NUL byte
-		if time.Since(alarms[k]).Hours() >= hours && kind != "Governance" && kind != "Upgrade" {
-			l(fmt.Sprintf("🗑 not restoring old alarm (%v >%.2f hours) from cache - %s", alarms[k], hours, shown))
-			if hasPagerduty && what == "PagerDuty" {
-				l("NOTE: stale alarms may need to be manually cleared from PagerDuty!")
-			}
-			delete(alarms, k)
-			continue
-		}
-		l(fmt.Sprintf("📂 restored %s alarm state - %s", what, shown))
-	}
 }
 
 // listenAddr is where the dashboard listens; an empty listen_address means every interface.

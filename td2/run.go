@@ -92,6 +92,12 @@ func Run(configFile, stateFile, chainConfigDirectory string, password *string) e
 		}()
 	}
 
+	// alarms restored for chains that have left the configuration are closed here, nothing else would. This comes
+	// after the dashboard is up because the log lines it writes go to the dashboard's feed.
+	for _, m := range alarms.restored(td) {
+		td.alertChan <- m
+	}
+
 	// tenderduty health checks:
 	if td.Healthcheck.Enabled {
 		td.pingHealthcheck()

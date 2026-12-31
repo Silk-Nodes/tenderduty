@@ -142,6 +142,7 @@ func pickNode(results []probeResult, maxLag int64, now time.Time) int {
 // applyProbes records each node's probe outcome and returns the index of the node to use, or -1.
 func (cc *ChainConfig) applyProbes(results []probeResult) int {
 	top, topTime := best(results)
+	cc.seedBlock(top, topTime)
 	for _, r := range results {
 		node := r.node
 		node.height, node.lag = r.height, 0
@@ -163,6 +164,19 @@ func (cc *ChainConfig) applyProbes(results []probeResult) int {
 	return pickNode(results, int64(td.LagBlocks), time.Now())
 }
 
+// seedBlock takes the chain's last block from the first node status after a start. Without it a restart during a
+// halt knows nothing about the chain until the next block arrives, so it could neither raise the stalled alarm nor
+// tell when to resolve one restored from the state file.
+func (cc *ChainConfig) seedBlock(height int64, blockTime time.Time) {
+	if !cc.lastBlockTime.IsZero() || blockTime.IsZero() {
+		return
+	}
+	if now := time.Now(); blockTime.After(now) { // a node clock ahead of ours
+		blockTime = now
+	}
+	cc.lastBlockNum, cc.lastBlockTime = height, blockTime
+}
+
 // markDown records that a node cannot be used and why. The transition is logged once, later probes only
 // refresh the message.
 func (cc *ChainConfig) markDown(node *NodeConfig, msg string) {
@@ -180,7 +194,6 @@ func (cc *ChainConfig) markDown(node *NodeConfig, msg string) {
 // markUp records that a node answered correctly.
 func (cc *ChainConfig) markUp(node *NodeConfig) {
 	if node.down {
-		node.wasDown = true
 		l(fmt.Sprintf("🟢 %-12s node %s is healthy again", cc.name, node.Url))
 	}
 	node.down, node.lastMsg, node.downSince = false, "", time.Time{}
@@ -241,8 +254,9 @@ func (cc *ChainConfig) newRpc() error {
 		if u, ok := getRegistryUrl(cc.ChainId); ok {
 			node := guessPublicEndpoint(u)
 			l(cc.ChainId, "⛑ attempting to use public fallback node", node)
-			if _, _, err := probe(node, cc.ChainId); err == nil {
+			if h, t, err := probe(node, cc.ChainId); err == nil {
 				l(cc.ChainId, "⛑ connected to public endpoint", node)
+				cc.seedBlock(h, t)
 				return cc.useNode(node)
 			}
 		} else {

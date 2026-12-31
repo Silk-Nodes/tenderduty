@@ -388,6 +388,7 @@ const proposalGrace = 15 * time.Minute
 // before the plan exists; a vote can close less than an hour before the upgrade height.
 func (cc *ChainConfig) alertUpgrade() {
 	if !cc.Alerts.UpgradeAlerts {
+		cc.sweepUpgradeAlarms(nil) // switched off with a notice still open
 		return
 	}
 	prop := cc.upgradeProposal()
@@ -481,8 +482,9 @@ func (cc *ChainConfig) sweepUpgradeAlarms(keep []string) {
 var proposalNumber = regexp.MustCompile(`#(\d+)`)
 
 // sweepGovAlarms resolves governance alarms restored from the state file for proposals that left their voting
-// period while tenderduty was down. Skipped while the proposals could not be read.
-func (cc *ChainConfig) sweepGovAlarms() {
+// period while tenderduty was down, or all of them when the reminders are off for the chain. Skipped while the
+// proposals could not be read.
+func (cc *ChainConfig) sweepGovAlarms(off bool) {
 	if cc.proposalsStale {
 		return
 	}
@@ -501,7 +503,11 @@ func (cc *ChainConfig) sweepGovAlarms() {
 			what = msg[:i]
 		}
 		id := *cc.alertId("gov" + strings.TrimPrefix(proposalNumber.FindString(msg), "#"))
-		td.alertText(cc.name, msg, "voting on "+what+" has ended", "info", true, &id)
+		text := "voting on " + what + " has ended"
+		if off {
+			text = "governance reminders are off for " + cc.name + ", closing " + what
+		}
+		td.alertText(cc.name, msg, text, "info", true, &id)
 	}
 }
 
@@ -509,6 +515,11 @@ func (cc *ChainConfig) sweepGovAlarms() {
 // voting period is nearly over, and resolves both once the vote is cast or the period ends.
 func (cc *ChainConfig) alertGov() {
 	if !cc.Alerts.GovAlerts || cc.operator == "" {
+		// switched off, or the validator left the config, with a reminder still open. A consensus address whose
+		// operator has not been found yet is neither.
+		if !cc.Alerts.GovAlerts || cc.rpcOnly() {
+			cc.sweepGovAlarms(true)
+		}
 		return
 	}
 	if cc.govAlarms == nil {
@@ -565,7 +576,7 @@ func (cc *ChainConfig) alertGov() {
 		}
 		delete(cc.govAlarms, pid)
 	}
-	cc.sweepGovAlarms()
+	cc.sweepGovAlarms(false)
 }
 
 // alertVotingPower sends a one-off notice when the delegated stake moved by more than the configured share
